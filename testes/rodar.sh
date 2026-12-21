@@ -27,4 +27,5 @@ sleep 1
 
 echo "== Site: fluxo dos autos do PROJUDI"; node teste.js
 echo "== Site: telas, barra lateral e paleta"; node teste-telas.js
+echo "== Extensão: painel, revisão de PDF/HTML e ZIP em partes"; node teste-painel.js
 echo "== Gerenciador de Perícia PHP"; PF_ARMAZ="$PHPDIR/armazenamento" node teste-php.js
