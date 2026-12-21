@@ -7,6 +7,9 @@ const blobUrls = new Set();
 const pedidos = new Map(); // pedidoId -> { arquivos: [...] }
 const PARTE = 4 * 1024 * 1024;   // 4 MB por mensagem
 const TENTATIVAS = 3;
+// Tamanho de cada parte do ZIP (processos grandes saem em vários ZIPs, sem deixar arquivo de fora).
+const ZIP_PARTE_BYTES = 700 * 1024 * 1024;
+const ZIP_PARTE_ARQUIVOS = 1500;
 
 function uniqueName(name, used) {
   if (!used.has(name)) { used.add(name); return name; }
@@ -29,19 +32,58 @@ async function fetchBytes(url) {
 }
 
 const ehPdf = (d) => d[0] === 0x25 && d[1] === 0x50 && d[2] === 0x44 && d[3] === 0x46; // %PDF
+const inicioTexto = (d, n) => new TextDecoder("latin1").decode(d.subarray(0, n || 4096));
+// Parece HTML (decisão/despacho do PROJUDI)? Aceita BOM e espaços antes do primeiro "<".
+const pareceHtml = (d) => d.length > 8 && /^(\xef\xbb\xbf|\xff\xfe|\xfe\xff)?\s*</.test(inicioTexto(d, 512)) &&
+  /<(html|body|p|div|table|span|br|font|meta|head|style|!doctype)\b/i.test(inicioTexto(d));
+// Página de login ou de sessão expirada do PROJUDI no lugar do documento.
+const paginaDeSessao = (d) => {
+  const t = inicioTexto(d, 20000);
+  if (/type\s*=\s*["']?password/i.test(t) || /action\s*=\s*["'][^"']*LogOn/i.test(t)) return true;
+  // aviso curto de sessão (um documento de verdade é bem maior que isso)
+  return d.length < 3000 && /sess[aã]o (expirada|encerrada)|efetue (o )?login/i.test(t);
+};
 
-// Baixa um arquivo do PROJUDI e devolve os bytes do documento (PDF limpo quando possível).
+// HTML salvo fora do PROJUDI perde o "charset" que vinha no cabeçalho da resposta:
+// grava a codificação dentro do arquivo para os acentos abrirem certos.
+function comCharset(data, ct) {
+  const t = inicioTexto(data, 4096);
+  if (/<meta[^>]+charset/i.test(t)) return data;
+  let cs = (ct.match(/charset=([\w-]+)/i) || [])[1];
+  if (!cs) { try { new TextDecoder("utf-8", { fatal: true }).decode(data); cs = "utf-8"; } catch (_) { cs = "windows-1252"; } }
+  const meta = new TextEncoder().encode(`<meta charset="${cs}">\n`);
+  const out = new Uint8Array(meta.length + data.length);
+  out.set(meta, 0); out.set(data, meta.length);
+  return out;
+}
+
+// Baixa um arquivo do PROJUDI e devolve os bytes do documento.
+// PDF: tira de dentro do .p7s quando preciso. HTML: idem, confere que é mesmo o documento
+// (e não a página de login) e grava a codificação. Outros formatos: tira do .p7s se der.
 async function obterArquivo(f) {
+  const formato = f.formato || (f.isPdf ? "pdf" : "html");
   let ultimo;
   for (let t = 1; t <= TENTATIVAS; t++) {
     try {
       const { data, ct } = await fetchBytes(f.url);
-      if (f.isPdf && !ehPdf(data)) {
+      if (formato === "pdf") {
+        if (ehPdf(data)) return data;
         if (ct.includes("text/html")) throw new Error("o PROJUDI devolveu uma página no lugar do PDF (sessão expirada?)");
         const pdf = pdfDeP7s(data);           // assinatura .p7s com o PDF dentro
         if (pdf) return pdf;
         throw new Error("arquivo sem PDF reconhecível");
       }
+      if (formato === "html") {
+        let doc = data;
+        if (!pareceHtml(doc) && pareceP7s(doc)) doc = conteudoDeP7s(doc, pareceHtml) || doc;
+        if (!pareceHtml(doc)) {
+          if (ehPdf(doc)) return doc;          // alguns "HTML" já vêm convertidos em PDF
+          throw new Error("o arquivo não trouxe o documento HTML");
+        }
+        if (paginaDeSessao(doc)) throw new Error("o PROJUDI devolveu a tela de login (sessão expirada?)");
+        return comCharset(doc, ct);
+      }
+      if (pareceP7s(data)) return conteudoDeP7s(data) || data;
       return data;
     } catch (e) {
       ultimo = e;
@@ -51,36 +93,85 @@ async function obterArquivo(f) {
   throw ultimo;
 }
 
+// Índice e relatório de falhas que vão dentro do ZIP.
+function csv(v) { return '"' + String(v == null ? "" : v).replace(/"/g, '""') + '"'; }
+function textoBytes(s) { return new TextEncoder().encode(s); }
+function anexosDoRelatorio(files, resultados) {
+  const linhas = [["movimentacao", "tipo_movimentacao", "data", "formato", "arquivo", "situacao", "motivo"].map(csv).join(";")];
+  files.forEach((f, i) => {
+    const r = resultados[i] || {};
+    linhas.push([f.mov, f.tipo, f.data, f.formato || (f.isPdf ? "pdf" : "html"), f.zipName, r.ok ? "baixado" : "faltou", r.erro || ""].map(csv).join(";"));
+  });
+  const anexos = [{ name: "INDICE.csv", data: textoBytes("\ufeff" + linhas.join("\r\n") + "\r\n") }];
+  const falhas = files.map((f, i) => [f, resultados[i] || {}]).filter(([, r]) => !r.ok);
+  if (falhas.length) {
+    const txt = "Arquivos que não entraram neste ZIP\r\n" +
+      "(a extensão tenta baixá-los avulsos na mesma pasta; se faltar algum, abra no PROJUDI)\r\n\r\n" +
+      falhas.map(([f, r]) => `Mov. ${f.mov || "?"} · ${f.zipName} — ${r.erro || "falhou"}`).join("\r\n") + "\r\n";
+    anexos.push({ name: "LEIA-ME_FALHAS.txt", data: textoBytes(txt) });
+  }
+  return anexos;
+}
+
 let zipsAtivos = 0;
 const restantes = () => blobUrls.size + pedidos.size + zipsAtivos;
 
 async function montarZip(msg) {
   const { files, tabId, jobId, zipFilename, folder } = msg;
+  const maxArquivos = Math.max(1, Number(msg.parteArquivos) || ZIP_PARTE_ARQUIVOS);
   const fim = (r) => chrome.runtime.sendMessage({ type: "ZIP_PRONTO", jobId, tabId, zipFilename, folder, ...r }).catch(() => {});
-  const progresso = (text) => chrome.runtime.sendMessage({ type: "ZIP_PROGRESS", tabId, text }).catch(() => {});
+  const progresso = (text, atual, total) => chrome.runtime.sendMessage({ type: "ZIP_PROGRESS", tabId, text, atual, total }).catch(() => {});
   zipsAtivos++;
   try {
-    const out = [];
+    let out = [];
+    let tamanhoParte = 0;
+    let parte = 0, bytesTotais = 0;
     const failed = [];
-    const used = new Set();
+    const resultados = [];   // um por arquivo, na ordem da lista: { id, ok, erro }
+    let used = new Set();
+    const nomeParte = (n) => zipFilename.replace(/\.zip$/i, "") + `_parte${n}.zip`;
+    // Processo grande vira ZIP em partes: nenhum arquivo fica de fora por limite de memória
+    // ou do formato ZIP (4 GB / 65 mil arquivos). Cada parte é baixada assim que fica pronta.
+    async function fecharParte() {
+      parte++;
+      progresso(`Montando a parte ${parte} do ZIP (${out.length} arquivos)…`, null, null);
+      const blob = buildZip(out);
+      const url = URL.createObjectURL(blob);
+      blobUrls.add(url);
+      bytesTotais += blob.size;
+      const r = await chrome.runtime.sendMessage({ type: "ZIP_PARTE", jobId, tabId, url, filename: `${folder}/${nomeParte(parte)}` }).catch(() => null);
+      if (!r || !r.ok) throw new Error(`não foi possível salvar a parte ${parte} do ZIP`);
+      out = []; tamanhoParte = 0; used = new Set();
+    }
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
-      progresso(`Buscando ${i + 1}/${files.length}…`);
+      progresso(`Buscando ${i + 1}/${files.length}…`, i, files.length);
       try {
         const data = await obterArquivo(f);
+        if (out.length && (tamanhoParte + data.length > ZIP_PARTE_BYTES || out.length >= maxArquivos)) await fecharParte();
         // guarda como Blob (o Chrome pode tirar da memória) e já calcula o CRC do ZIP
         out.push({ name: uniqueName(f.zipName, used), data: new Blob([data]), crc: crc32(data), size: data.length });
+        tamanhoParte += data.length;
+        resultados.push({ id: f.idArquivo, ok: true, parte: parte + 1 });
       } catch (e) {
-        failed.push(f);
+        if (/parte \d+ do ZIP/.test(String(e && e.message))) throw e;
+        failed.push({ ...f, erro: String(e && e.message || e) });
+        resultados.push({ id: f.idArquivo, ok: false, erro: String(e && e.message || e) });
       }
       await new Promise((r) => setTimeout(r, 120)); // ritmo gentil com o servidor do tribunal
     }
-    if (!out.length) { fim({ ok: false, failed, error: "Nenhum arquivo pôde ser obtido. Confira se o login no PROJUDI ainda está ativo." }); return; }
-    progresso(`Montando o ZIP (${out.length} arquivos)…`);
+    if (!resultados.some((r) => r.ok)) { fim({ ok: false, failed, resultados, error: "Nenhum arquivo pôde ser obtido. Confira se o login no PROJUDI ainda está ativo." }); return; }
+    progresso(`Montando o ZIP (${out.length} arquivos)…`, files.length, files.length);
+    for (const a of anexosDoRelatorio(files, resultados)) {
+      out.push({ name: uniqueName(a.name, used), data: new Blob([a.data]), crc: crc32(a.data), size: a.data.length });
+    }
     const blob = buildZip(out);
     const url = URL.createObjectURL(blob);
     blobUrls.add(url);
-    fim({ ok: true, url, count: out.length, bytes: blob.size, failed });
+    bytesTotais += blob.size;
+    const partes = parte ? parte + 1 : 1;
+    fim({ ok: true, url, zipFilename: parte ? nomeParte(partes) : zipFilename, partes,
+      count: resultados.filter((r) => r.ok).length, bytes: bytesTotais, failed, resultados });
   } catch (e) {
     fim({ ok: false, failed: files, error: String(e && e.message || e) });
   } finally {
@@ -155,7 +246,8 @@ chrome.runtime.onConnect.addListener((port) => {
     status(`Enviando ao Gerenciador de Perícia ${idx + 1}/${ped.arquivos.length}…`);
     try {
       const bytes = await obterArquivo(f);
-      blob = new Blob([bytes], { type: f.isPdf ? "application/pdf" : "text/html" });
+      const formato = f.formato || (f.isPdf ? "pdf" : "html");
+      blob = new Blob([bytes], { type: ehPdf(bytes) ? "application/pdf" : formato === "html" ? "text/html" : "application/octet-stream" });
       parte = 0; totalPartes = Math.max(1, Math.ceil(blob.size / PARTE));
       port.postMessage({ arquivo: { ...meta, tamanho: blob.size, mime: blob.type }, partes: totalPartes });
       await enviarParte();
