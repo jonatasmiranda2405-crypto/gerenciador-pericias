@@ -24,7 +24,7 @@ window.addEventListener("message", (ev) => {
 // Progresso do ZIP → página
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg?.type === "ZIP_PROGRESS") {
-    window.postMessage({ __projudiPdf: "progress", text: msg.text }, window.location.origin);
+    window.postMessage({ __projudiPdf: "progress", text: msg.text, atual: msg.atual, total: msg.total }, window.location.origin);
   } else if (msg?.type === "ZIP_FIM") {
     window.postMessage({ __projudiPdf: "zipfim", jobId: msg.jobId, res: msg.res }, window.location.origin);
   }
