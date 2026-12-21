@@ -24,6 +24,30 @@ const MOVS = [
   { n: 4, tipo: "Juntada -> Laudo Complementar", data: "13/10/2026 15:00:00", arqs: ["1004"], extra: true },
 ];
 
+// Processo grande (Id=88): PDF, HTML puro, HTML assinado (.p7s), uma movimentação com 40 arquivos que
+// chegam em duas levas, uma movimentação lenta (11 s), um HTML que devolve a tela de login e um áudio.
+const GRANDE = [
+  { n: 1, tipo: "Juntada -> Petição -> Inicial", data: "10/02/2026 09:12:00", arqs: [["g1", "peticao_inicial.pdf"]] },
+  { n: 2, tipo: "Decisão -> Recebimento", data: "11/02/2026 10:00:00", arqs: [["g2", "decisao.html"]] },
+  { n: 3, tipo: "Despacho -> Mero Expediente", data: "12/02/2026 10:00:00", arqs: [["g3", "despacho.html.p7s"]] },
+  { n: 4, tipo: "Juntada -> Documentos", data: "13/02/2026 10:00:00", arqs: Array.from({ length: 40 }, (_, i) => ["gm" + i, `documento_${String(i + 1).padStart(2, "0")}.pdf`]), levas: true },
+  { n: 5, tipo: "Juntada -> Petição -> Quesitos", data: "14/02/2026 10:00:00", arqs: [["g5", "quesitos.pdf.p7s"]], lenta: true },
+  { n: 6, tipo: "Decisão -> Saneamento", data: "15/02/2026 10:00:00", arqs: [["g6", "saneamento.html"]] },
+  { n: 7, tipo: "Juntada -> Mídia", data: "16/02/2026 10:00:00", arqs: [["g7", "audiencia.mp3"]] },
+];
+const ARQ_GRANDE = {};
+for (const m of GRANDE) for (const [id, nome] of m.arqs) ARQ_GRANDE[id] = nome;
+const DECISAO = '<html><body><p>DECISÃO</p><p>Recebo a inicial. Cite-se a parte ré. Goiânia, 11 de fevereiro de 2026.</p></body></html>';
+function despachoP7s() {
+  const alvo = path.join(D, ".saida", "despacho.html.p7s");
+  if (!fs.existsSync(alvo)) {
+    const fonte = path.join(D, ".saida", "despacho.html");
+    fs.writeFileSync(fonte, Buffer.from("<html><body><p>DESPACHO</p><p>Intime-se o perito para dizer se aceita o encargo.</p></body></html>", "latin1"));
+    require("child_process").execSync(`openssl cms -sign -binary -nodetach -outform DER -in ${fonte} -signer ${CERT}/c.pem -inkey ${CERT}/k.pem -out ${alvo}`, { stdio: "ignore" });
+  }
+  return fs.readFileSync(alvo);
+}
+
 const cookies = (req) => Object.fromEntries((req.headers.cookie || "").split(/;\s*/).filter(Boolean).map((c) => c.split("=")));
 const html = (res, corpo, extra = {}) => { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", ...extra }); res.end(`<!doctype html><meta charset="utf-8"><body>${corpo}</body>`); };
 const redir = (res, to, extra = {}) => { res.writeHead(302, { Location: to, ...extra }); res.end(); };
@@ -66,6 +90,39 @@ function projudi(req, res, u) {
       <button id="cf-ok" onclick="document.cookie='cf=1; path=/; Secure'; location.reload()">Verificar</button></div>`);
     if (tipo === "23") return html(res, formCodigo(u.searchParams.get("NumeroProcesso") || "", u.searchParams.get("CodigoAcesso") || ""));
     return html(res, formBusca(tipo));
+  }
+  if (p === "/Processo" && u.searchParams.get("Id") === "88") {
+    if (!logado && !pub) return redir(res, "/");
+    const NUM2 = "5000088-11.2026.8.09.0051";
+    const linhas = GRANDE.map((m) => `
+      <tr><td>${m.n}</td><td>${m.tipo}<br>${m.data} SERVIDOR</td>
+      <td><a href="javascript:void(0)" onclick="carregar(${m.n})"><img id="MostrarArquivos_${m.n}" alt="arquivos" width="10" height="10" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></a></td></tr>
+      <tr id="arqs_${m.n}"><td colspan="3"></td></tr>`).join("");
+    return html(res, `<h2>Processo ${NUM2}</h2><table id="movs">${linhas}</table>
+      <script>
+        const M = ${JSON.stringify(Object.fromEntries(GRANDE.map((m) => [m.n, { arqs: m.arqs, levas: !!m.levas, lenta: !!m.lenta }])))};
+        const li = ([id,nome]) => '<li><span nome_arquivo="'+nome+'"></span><a href="/Arquivo?Id_MovimentacaoArquivo='+id+'&hash=x">'+nome+'</a></li>';
+        function carregar(n){
+          const td = document.querySelector('#arqs_'+n+' td'), m = M[n];
+          if (td.innerHTML) { td.innerHTML = ''; return; }          // o PROJUDI fecha a lista no segundo clique
+          setTimeout(() => {
+            if (!m.levas) { td.innerHTML = '<ul class="lista_arquivos">' + m.arqs.map(li).join('') + '</ul>'; return; }
+            td.innerHTML = '<ul class="lista_arquivos">' + m.arqs.slice(0, 15).map(li).join('') + '</ul>';
+            setTimeout(() => td.querySelector('ul').insertAdjacentHTML('beforeend', m.arqs.slice(15).map(li).join('')), 900);
+          }, m.lenta ? 11000 : 200);
+        }
+      </script>`);
+  }
+  if (p === "/Arquivo" && ARQ_GRANDE[u.searchParams.get("Id_MovimentacaoArquivo")]) {
+    if (!logado && !pub) return html(res, "<p>Sessão expirada</p>");
+    const id = u.searchParams.get("Id_MovimentacaoArquivo");
+    const nome = ARQ_GRANDE[id];
+    if (id === "g2") { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }); return res.end(DECISAO); }
+    if (id === "g3") { res.writeHead(200, { "Content-Type": "application/pkcs7-signature" }); return res.end(despachoP7s()); }
+    if (id === "g6") return html(res, `<form action="/LogOn?PaginaAtual=7"><input type="password" name="Senha"></form>`); // sessão caiu
+    if (id === "g7") { res.writeHead(200, { "Content-Type": "audio/mpeg" }); return res.end(Buffer.from("ID3 audio de teste")); }
+    res.writeHead(200, { "Content-Type": nome.endsWith(".p7s") ? "application/pkcs7-signature" : "application/pdf" });
+    return res.end(fs.readFileSync(path.join(D, nome.endsWith(".p7s") ? "quesitos.pdf.p7s" : "peticao.pdf")));
   }
   if (p === "/Processo") {
     if (!logado && !pub) return redir(res, "/");
