@@ -1,10 +1,29 @@
-// Extrai o PDF de dentro de um arquivo .p7s (assinatura CMS/PKCS#7 "attached").
-// O PDF fica no eContent da assinatura, como OCTET STRING — às vezes partida em pedaços
-// (codificação BER indefinida). Percorre a estrutura ASN.1 e junta os pedaços.
-// Devolve Uint8Array do PDF, ou null se não achar.
+// Extrai o documento de dentro de um arquivo .p7s (assinatura CMS/PKCS#7 "attached").
+// O documento (PDF, HTML…) fica no eContent da assinatura, como OCTET STRING — às vezes partida
+// em pedaços (codificação BER indefinida). Percorre a estrutura ASN.1 e junta os pedaços.
+// pdfDeP7s devolve o PDF; conteudoDeP7s devolve o maior conteúdo que passar no teste `aceita`.
+// Os dois devolvem Uint8Array, ou null se não acharem.
 function pdfDeP7s(bytes) {
   const ehPdf = (u) => u.length > 4 && u[0] === 0x25 && u[1] === 0x50 && u[2] === 0x44 && u[3] === 0x46;
   if (ehPdf(bytes)) return bytes;
+  const achado = conteudoDeP7s(bytes, ehPdf);
+  if (achado) return achado;
+
+  // Último recurso: o PDF costuma estar inteiro (não partido) — recorta de %PDF até o último %%EOF.
+  const txt = new TextDecoder("latin1").decode(bytes);
+  const a = txt.indexOf("%PDF-");
+  const b = txt.lastIndexOf("%%EOF");
+  if (a >= 0 && b > a) return bytes.slice(a, b + 5);
+  return null;
+}
+
+// Parece uma assinatura CMS (SEQUENCE no começo)?
+function pareceP7s(bytes) {
+  return bytes.length > 16 && bytes[0] === 0x30 && (bytes[1] === 0x80 || (bytes[1] & 0x80) !== 0);
+}
+
+function conteudoDeP7s(bytes, aceita) {
+  aceita = aceita || (() => true);
 
   // Lê um elemento ASN.1 em pos; devolve { tag, construido, ini, fim, prox, indef }
   function ler(pos, limite) {
@@ -41,16 +60,19 @@ function pdfDeP7s(bytes) {
   }
 
   let achado = null;
-  // Percorre a árvore procurando a primeira OCTET STRING (tag 0x04 / 0x24) que comece com %PDF.
+  // Percorre a árvore e guarda a maior OCTET STRING (tag 0x04 / 0x24) que passe no teste.
   function andar(p, limite, prof) {
-    while (p < limite && !achado && prof < 40) {
+    while (p < limite && prof < 40) {
       if (bytes[p] === 0 && bytes[p + 1] === 0) return p + 2; // fim de conteúdo indefinido
       const el = ler(p, limite); if (!el) return limite;
       if ((el.tag & 0x1f) === 0x04) {
         const pedacos = [];
         const fim = octetos(el, limite, pedacos);
         const total = pedacos.reduce((s, x) => s + x.length, 0);
-        if (total > 4 && ehPdf(pedacos[0].length >= 4 ? pedacos[0] : juntar(pedacos))) { achado = juntar(pedacos); return fim; }
+        if (total > 4 && (!achado || total > achado.length)) {
+          const junto = juntar(pedacos);
+          if (aceita(junto)) achado = junto;
+        }
         p = fim; continue;
       }
       if (el.construido) {
@@ -69,13 +91,6 @@ function pdfDeP7s(bytes) {
   }
 
   try { andar(0, bytes.length, 0); } catch (_) {}
-  if (achado) return achado;
-
-  // Último recurso: o PDF costuma estar inteiro (não partido) — recorta de %PDF até o último %%EOF.
-  const txt = new TextDecoder("latin1").decode(bytes);
-  const a = txt.indexOf("%PDF-");
-  const b = txt.lastIndexOf("%%EOF");
-  if (a >= 0 && b > a) return bytes.slice(a, b + 5);
-  return null;
+  return achado;
 }
-if (typeof module !== "undefined") module.exports = { pdfDeP7s };
+if (typeof module !== "undefined") module.exports = { pdfDeP7s, conteudoDeP7s, pareceP7s };
