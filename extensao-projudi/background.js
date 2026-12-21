@@ -268,7 +268,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   // Progresso vindo do offscreen → repassa para a aba
   if (msg?.type === "ZIP_PROGRESS" && msg.tabId != null) {
-    chrome.tabs.sendMessage(msg.tabId, { type: "ZIP_PROGRESS", text: msg.text }).catch(() => {});
+    chrome.tabs.sendMessage(msg.tabId, { type: "ZIP_PROGRESS", text: msg.text, atual: msg.atual, total: msg.total }).catch(() => {});
     return;
   }
 
@@ -295,12 +295,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         await ensureOffscreen();
         const jobId = crypto.randomUUID();
-        const r = await chrome.runtime.sendMessage({ target: "offscreen", type: "BUILD_ZIP", files: lista, tabId, jobId, zipFilename, folder });
+        // tamanho das partes do ZIP: só os testes automáticos mudam (chave "teste.zipParteArquivos")
+        const parteArquivos = Number((await chrome.storage.local.get("teste.zipParteArquivos"))["teste.zipParteArquivos"]) || 0;
+        const r = await chrome.runtime.sendMessage({ target: "offscreen", type: "BUILD_ZIP", files: lista, tabId, jobId, zipFilename, folder, parteArquivos });
         if (!r?.iniciado) { sendResponse({ ok: false, error: "Não foi possível começar o ZIP." }); return; }
         sendResponse({ ok: true, iniciado: true, jobId, total: lista.length, demo });
       } catch (e) {
         sendResponse({ ok: false, error: String(e && e.message || e) });
       }
+    })();
+    return true;
+  }
+
+  // Uma parte de um ZIP grande ficou pronta: baixa já (o offscreen espera para seguir).
+  if (msg?.type === "ZIP_PARTE") {
+    if (!String(sender.url || "").startsWith(chrome.runtime.getURL("offscreen.html"))) return;
+    (async () => {
+      const dl = await download({ url: msg.url, filename: nomeSeguro(msg.filename, "PROJUDI_parte.zip") });
+      if (dl.ok) await guardarRevoke(dl.id, msg.url);
+      sendResponse({ ok: dl.ok });
     })();
     return true;
   }
@@ -313,18 +326,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       let zipOk = false;
       try {
         if (msg.ok && msg.url) {
-          const dl = await download({ url: msg.url, filename: nomeSeguro(zipFilename, "PROJUDI.zip") });
+          // ZIP em partes: todas vão para a pasta do processo
+          const nome = msg.partes > 1 ? `${nomeSeguro(folder, "PROJUDI")}/${nomeSeguro(zipFilename, "PROJUDI.zip")}` : nomeSeguro(zipFilename, "PROJUDI.zip");
+          const dl = await download({ url: msg.url, filename: nome });
           zipOk = dl.ok;
           if (dl.ok) await guardarRevoke(dl.id, msg.url);
         }
-        // Arquivos que não entraram no ZIP são baixados avulsos, para não perder nada.
+        // PDFs que não entraram no ZIP são baixados avulsos, para não perder nada.
+        // HTML e outros formatos não: o arquivo cru costuma ser a assinatura .p7s ou a tela de login.
         const failed = soArquivosDoProjudi(msg.failed || []);
         let avulsos = 0;
+        const avulsoIds = [];
         for (const f of failed) {
+          if ((f.formato || (f.isPdf ? "pdf" : "html")) !== "pdf") continue;
           const r = await download({ url: f.url, filename: `${nomeSeguro(folder, "PROJUDI")}/${nomeSeguro(f.zipName, "arquivo.pdf")}` });
-          if (r.ok) avulsos++;
+          if (r.ok) { avulsos++; avulsoIds.push(f.idArquivo); }
         }
-        const res = { ok: zipOk, count: zipOk ? msg.count : 0, bytes: msg.bytes || 0, avulsos, falhas: failed.length - avulsos, error: zipOk ? null : (msg.error || "Não foi possível salvar o ZIP.") };
+        const resultados = (Array.isArray(msg.resultados) ? msg.resultados : []).map((r) => ({ id: String(r.id || ""), ok: !!r.ok, avulso: avulsoIds.includes(r.id), erro: r.ok ? "" : String(r.erro || "falhou").slice(0, 200) }));
+        const res = { ok: zipOk, partes: msg.partes || 1, zipFilename, count: zipOk ? msg.count : 0, bytes: msg.bytes || 0, avulsos, falhas: failed.length - avulsos, resultados, error: zipOk ? null : (msg.error || "Não foi possível salvar o ZIP.") };
         if (tabId != null) chrome.tabs.sendMessage(tabId, { type: "ZIP_FIM", jobId, res }).catch(() => {});
       } catch (e) {
         if (tabId != null) chrome.tabs.sendMessage(tabId, { type: "ZIP_FIM", jobId, res: { ok: false, error: String(e && e.message || e) } }).catch(() => {});
